@@ -146,3 +146,12 @@ msgstr "Lista de tareas"
 #, c-format
 msgid "lumen-notes: unknown option %s"
 msgstr "lumen-notes: opción desconocida %s"
+
+msgid "“%s” was changed by another program."
+msgstr "Otro programa cambió «%s»."
+
+msgid "Saving would replace those changes with what is in this window."
+msgstr "Guardar reemplazaría esos cambios con lo que hay en esta ventana."
+
+msgid "_Overwrite"
+msgstr "_Sobrescribir"
