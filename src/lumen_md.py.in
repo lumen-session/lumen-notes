@@ -287,14 +287,30 @@ def render(text, spans):
 
 # ---- the toolbar's edits: (text, selection start, selection end) -> the same, changed
 
+def _has_sign(run, sign):
+    """Whether a run of so many signs has this one in it: of stars, one is italic, two bold, three both."""
+    return run % 2 == 1 if sign == "*" else run >= len(sign)
+
+
+def _run(text, c):
+    return len(text) - len(text.lstrip(c))
+
+
 def toggle_wrap(text, start, end, sign):
     """**selection**: on, or off when it already is."""
-    n = len(sign)
-    if text[max(0, start - n):start] == sign and text[end:end + n] == sign:
+    n, c = len(sign), sign[0]
+    before = _run(text[:start][::-1], c)
+    if _has_sign(min(before, _run(text[end:], c)), sign):
         return text[:start - n] + text[start:end] + text[end + n:], start - n, end - n
     inner = text[start:end]
-    if len(inner) >= 2 * n and inner.startswith(sign) and inner.endswith(sign):
-        return text[:start] + inner[n:-n] + text[end:], start, end - 2 * n
+    if len(inner) >= 2 * n and _has_sign(min(_run(inner, c), _run(inner[::-1], c)), sign):
+        body = inner[n:-n]
+        # "**a** and **b**": not one bold to take off, but two to make one of
+        alone = r"(?<!\*)\*(?!\*)" if sign == "*" else re.escape(sign)
+        if not body.startswith(c) and re.search(alone, body):
+            body = re.sub(alone, "", body)
+            return text[:start] + sign + body + sign + text[end:], start + n, start + n + len(body)
+        return text[:start] + body + text[end:], start, end - 2 * n
     # a selection keeps its spaces outside the signs
     lead = len(inner) - len(inner.lstrip())
     trail = len(inner) - len(inner.rstrip())
@@ -305,6 +321,7 @@ def toggle_wrap(text, start, end, sign):
 
 
 PREFIXES = re.compile(r"[ \t]*(#{1,6}[ \t]+|>[ \t]?|[-*+][ \t]+\[[ xX]\][ \t]+|[-*+][ \t]+|\d{1,9}[.)][ \t]+)")
+TICKED = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\[[xX]\][ \t]+")
 
 
 def _family(prefix):
@@ -340,6 +357,11 @@ def toggle_prefix(text, start, end, prefix):
     off = all(has(line) for line in lines if line.strip()) and any(line.strip() for line in lines)
     out, number = [], 1
     for line in lines:
+        ticked = None if off or prefix.startswith(">") else TICKED.match(line)
+        if ticked and prefix.startswith("- ["):
+            out.append(line)        # a task already, and done: it stays so
+            number += 1
+            continue
         m = PREFIXES.match(line)
         kept = m and _family(m.group(1)) != _family(prefix) and _family(m.group(1)) != "#"
         body = line[m.end():] if m and not kept else line
@@ -348,6 +370,8 @@ def toggle_prefix(text, start, end, prefix):
             out.append(indent + body if off else line)
             continue
         put = "%d. " % number if numbered else prefix
+        if ticked:
+            body = "[x] " + line[ticked.end():]        # the tick is kept, whatever the line becomes
         number += 1
         out.append(indent + put + body)
     new = "\n".join(out)

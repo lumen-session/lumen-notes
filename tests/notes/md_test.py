@@ -149,4 +149,26 @@ class Edits(unittest.TestCase):
         self.assertEqual(insert_block("a", 1, 1, "rule"), ("a\n\n---\n", 7, 7))
 
 
+class NothingIsLost(unittest.TestCase):
+    """The toolbar takes away neither a task's tick nor the bold of a text."""
+
+    def test_a_ticked_task_stays_ticked(self):
+        text = "- [x] done\nplain"
+        self.assertEqual(toggle_prefix(text, 0, len(text), "- [ ] ")[0], "- [x] done\n- [ ] plain")
+        self.assertEqual(toggle_prefix("- [x] a", 0, 0, "- ")[0], "- [x] a")
+        self.assertEqual(toggle_prefix("- [x] a\n- [ ] b", 0, 15, "1. ")[0], "1. [x] a\n2. b")
+        self.assertEqual(toggle_prefix("1. [x] a", 0, 0, "- ")[0], "- [x] a")
+        self.assertEqual(toggle_prefix("- [x] a", 0, 0, "## ")[0], "## [x] a")
+
+    def test_italic_keeps_bold(self):
+        self.assertEqual(toggle_wrap("a **word** b", 4, 8, "*"), ("a ***word*** b", 5, 9))
+        self.assertEqual(toggle_wrap("a **word** b", 2, 10, "*"), ("a ***word*** b", 3, 11))
+
+    def test_italic_still_comes_off_bold_italic(self):
+        self.assertEqual(toggle_wrap("a ***word*** b", 5, 9, "*"), ("a **word** b", 4, 8))
+        self.assertEqual(toggle_wrap("a ***word*** b", 5, 9, "**"), ("a *word* b", 3, 7))
+
+    def test_bold_over_two_bold_words_is_one_bold(self):
+        self.assertEqual(toggle_wrap("**a** and **b**", 0, 15, "**"), ("**a and b**", 2, 9))
+
 unittest.main()
