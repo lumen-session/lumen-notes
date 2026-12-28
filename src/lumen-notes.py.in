@@ -5,7 +5,7 @@ pencil) edits it on that same formatted text, with a toolbar; Markdown's signs s
 Ctrl+B bold, Ctrl+I italic, Ctrl+K link, Ctrl+S saves, Ctrl+Shift+S saves as, Ctrl+O opens, Ctrl+N opens another
 window, Ctrl+W closes. In the reader a click on a link opens it and one on a task's box ticks it. The encoding, the
 line ends and the mode of a file are kept. Needs Python's GObject introspection, GTK 3 and GtkSourceView 4."""
-import gettext, hashlib, json, os, sys
+import bisect, gettext, hashlib, itertools, json, os, sys
 from urllib.parse import unquote, urlparse
 
 sys.path.insert(0, "@pkgdatadir@")
@@ -19,6 +19,7 @@ from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, GtkSource, Pango
 import lumen_md as md
 import lumen_store as store
 import lumen_textio as tio
+from lumen_busy import apart, pressed
 from lumen_theme import theme
 
 _ = gettext.translation("@domain@", "@localedir@", fallback=True).gettext
@@ -27,6 +28,11 @@ COLUMN = 760            # the widest the text gets, in pixels
 SIDE = 28               # the least room at each side
 INDENT = 26             # a list's step, a quote's and a code block's room
 MAX = 20 * 1024 * 1024
+BOTTOM = 48             # the view's room under the last line, in pixels
+BIG = 100_000           # bytes or characters: what takes long enough to say so
+PAINT = 60              # ms: a frame or two, for that to be on the screen before the window is held
+AHEAD = Gdk.PRIORITY_REDRAW + 1     # after what is drawn, and not after GTK has measured a big text, seconds later
+MANY = 100              # tables and lines across: more would hold GTK for minutes as widgets, and are text
 CSS = """
 .notes headerbar, .notes .toolbar { background: %(bg)s; color: %(fg)s; box-shadow: none; border: none; }
 .notes .toolbar { padding: 4px 8px; border-bottom: 1px solid alpha(%(fg)s,.08); }
@@ -126,6 +132,26 @@ def on_disk(path):
         return None
 
 
+def read(path):
+    """(what on_disk() says, text, encoding, newline, byte order mark) of a file; OSError if it is not one to edit."""
+    if not os.path.exists(path):        # a name that is not there yet: the file is made when it is saved
+        return None, "", "utf-8", "\n", False
+    if os.path.getsize(path) > MAX:
+        raise OSError(_("The file is too big."))
+    disk = on_disk(path)
+    text, encoding, newline, bom = tio.read_text(path)
+    # the text buffer stops at a NUL, and a save would lose all that follows it
+    if "\0" in text:
+        raise OSError(_("It is not a text file."))
+    return disk, text, encoding, newline, bom
+
+
+def columns(rows):
+    """A table's rows as lines of a fixed-width text."""
+    wide = [max(len(row[c]) if c < len(row) else 0 for row in rows) for c in range(max(map(len, rows)))]
+    return "\n".join("  │  ".join(cell.ljust(w) for cell, w in zip(row, wide)).rstrip() for row in rows)
+
+
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app, path=None):
         super().__init__(application=app, icon_name="text-x-generic")
@@ -135,6 +161,7 @@ class Window(Gtk.ApplicationWindow):
         self.colours = app.colours
         self.path, self.encoding, self.newline, self.bom = None, "utf-8", "\n", False
         self.disk = None            # the file as it was last read or written here
+        self.loading, self.closed = None, False             # the file being read
         self.reading, self.pending, self.spans, self.margin = False, None, [], SIDE
         self.links, self.tasks = [], []          # in the reader: (start, end, url), (offset, origin in the source)
         self.source = GtkSource.Buffer(highlight_syntax=False, highlight_matching_brackets=False)
@@ -142,7 +169,7 @@ class Window(Gtk.ApplicationWindow):
         for b in (self.source, self.page):
             tags(b, self.colours)
         self.view = GtkSource.View(buffer=self.source, wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=24,
-                                   bottom_margin=48, pixels_below_lines=3, pixels_inside_wrap=1)
+                                   bottom_margin=BOTTOM, pixels_below_lines=3, pixels_inside_wrap=1)
         self.view.get_style_context().add_class("page")
         name = store.get("xsettings", "/Gtk/FontName", "") or "Sans 11"
         font = Pango.FontDescription(name)
@@ -172,8 +199,10 @@ class Window(Gtk.ApplicationWindow):
         self.pencil = Gtk.ToggleButton(image=Gtk.Image.new_from_icon_name("document-edit-symbolic",
                                                                           Gtk.IconSize.BUTTON),
                                        tooltip_text=_("Edit (Ctrl+E)"))
-        self.pencil.connect("toggled", lambda b: self.set_mode(not b.get_active()))
+        self.pencil.connect("toggled", self._turn)
         self.header.pack_end(self.pencil)
+        self.spinner = Gtk.Spinner(no_show_all=True)
+        self.header.pack_end(self.spinner)
 
         bar = Gtk.Box(spacing=2)
         bar.get_style_context().add_class("toolbar")
@@ -201,39 +230,76 @@ class Window(Gtk.ApplicationWindow):
         self.add(box)
         self._actions()
         self.connect("delete-event", self._delete)
+        self.connect("destroy", lambda *_a: setattr(self, "closed", True))
         self.show_all()
-        reading = bool(path and self.load(path) and self.source.get_char_count())
-        self.set_mode(reading)
+        if path:
+            self.load(path)
+        else:
+            self.set_mode(False)
         self._title()
 
     # ---- the file
 
     def load(self, path):
+        """Shows a file; a big one is read apart, with a sign that it is on its way."""
         path = os.path.abspath(path)
-        try:
-            if os.path.exists(path):
-                if os.path.getsize(path) > MAX:
-                    raise OSError(_("The file is too big."))
-                disk = on_disk(path)
-                text, encoding, newline, bom = tio.read_text(path)
-                # the text buffer stops at a NUL, and a save would lose all that follows it
-                if "\0" in text:
-                    raise OSError(_("It is not a text file."))
-                self.encoding, self.newline, self.bom = encoding, newline, bom
+
+        def work():
+            got = read(path)
+            return got + (md.analyze(got[1]),)
+
+        def away():
+            try:
+                answer = (work(), None)
+            except Exception as e:      # done() tells it
+                answer = (None, e)
+            GLib.idle_add(done, *answer, priority=AHEAD)
+
+        def done(got, error):
+            if self.closed:
+                return
+            if error:
+                self._wait(None)
+                self._error(_("“%(name)s” could not be opened: %(why)s") % {
+                    "name": os.path.basename(path), "why": getattr(error, "strerror", None) or str(error)})
+                self.set_mode(False)
             else:
-                disk, text = None, ""       # a name that is not there yet: the file is made when it is saved
+                self._show(path, *got)
+                self.set_mode(self.source.get_char_count() > 0)
+                self._wait(None)
+        try:
+            if not os.path.exists(path) or os.path.getsize(path) <= BIG:
+                done(work(), None)
+                return
         except OSError as e:
-            self._error(_("“%(name)s” could not be opened: %(why)s") % {"name": os.path.basename(path),
-                                                                         "why": e.strerror or str(e)})
-            return False
+            done(None, e)
+            return
+        self._wait(path)
+        self.set_mode(True)
+        GLib.timeout_add(PAINT, lambda: apart(away), priority=AHEAD)
+
+    def _wait(self, path):
+        """While a file is read there is nothing to write in, nor to save."""
+        self.loading = path
+        for name in ("save", "save-as", "mode"):
+            self.lookup_action(name).set_enabled(path is None)
+        self.pencil.set_sensitive(path is None)
+        self._sign(path is not None)
+        self._title()
+
+    def _sign(self, on):
+        self.spinner.set_property("active", on)
+        self.spinner.set_visible(on)
+
+    def _show(self, path, disk, text, encoding, newline, bom, spans):
+        self.encoding, self.newline, self.bom = encoding, newline, bom
         self.path, self.disk = path, disk
         self.source.begin_not_undoable_action()
         self.source.set_text(text)
         self.source.end_not_undoable_action()
         self.source.set_modified(False)
         self.source.place_cursor(self.source.get_start_iter())
-        self._restyle()
-        return True
+        self._now(spans)
 
     def text(self):
         return self.source.get_text(self.source.get_start_iter(), self.source.get_end_iter(), True)
@@ -323,11 +389,26 @@ class Window(Gtk.ApplicationWindow):
         return True
 
     def _title(self):
-        name = os.path.basename(self.path) if self.path else _("Untitled")
+        path = self.path or self.loading
+        name = os.path.basename(path) if path else _("Untitled")
         self.set_title(("• " if self.source.get_modified() else "") + name)
-        self.header.set_subtitle(os.path.dirname(self.path) if self.path else "")
+        self.header.set_subtitle(_("Opening…") if self.loading else os.path.dirname(path) if path else "")
 
     # ---- the two modes
+
+    def _turn(self, pencil):
+        """The pencil was pressed; a big text takes a while to be ready to read, and that is shown first."""
+        if pencil.get_active() or self.source.get_char_count() <= BIG:
+            self.set_mode(not pencil.get_active())
+            return
+        self._sign(True)
+
+        def go():
+            if not self.closed:
+                if self.reading == pencil.get_active():     # it was not pressed again meanwhile
+                    self.set_mode(not self.reading)
+                self._sign(False)
+        GLib.timeout_add(PAINT, go, priority=AHEAD)
 
     def set_mode(self, reading):
         if self.pencil.get_active() == reading:
@@ -335,10 +416,12 @@ class Window(Gtk.ApplicationWindow):
             return
         where = self._fraction()
         self.reading = reading
+        # with room under it GTK measures all of a new text at once: seconds with some megabytes
+        self.view.set_bottom_margin(0)
+        GLib.idle_add(self.view.set_bottom_margin, BOTTOM)
         if reading:
             if self.pending:
-                GLib.source_remove(self.pending)
-                self._restyle()
+                self._now()
             self.view.set_buffer(self.page)     # first: a widget is anchored in the view that shows the buffer
             self._render()
         else:
@@ -358,6 +441,8 @@ class Window(Gtk.ApplicationWindow):
         return adj.get_value() / room if room > 0 else 0
 
     def _scroll_to(self, fraction):
+        if self.closed:
+            return False
         adj = self.scroll.get_vadjustment()
         adj.set_value(fraction * max(0, adj.get_upper() - adj.get_page_size()))
         return False
@@ -385,13 +470,19 @@ class Window(Gtk.ApplicationWindow):
         # at once for a small text, a moment after the last key for a large one
         self.pending = GLib.timeout_add(30 if self.source.get_char_count() < 200_000 else 400, self._restyle)
 
-    def _restyle(self):
+    def _now(self, spans=None):
+        """What waits for a moment without keys, at once."""
+        if self.pending:
+            GLib.source_remove(self.pending)
+        self._restyle(spans)
+
+    def _restyle(self, spans=None):
         self.pending = None
         b = self.source
         start, end = b.get_bounds()
         for name in OURS:
             b.remove_tag_by_name(name, start, end)
-        self.spans = md.analyze(self.text())
+        self.spans = md.analyze(self.text()) if spans is None else spans
         for s in self.spans:
             name = "list0" if s.kind == "list" else s.kind      # the source's own spaces show the depth
             if name in OURS:
@@ -474,7 +565,7 @@ class Window(Gtk.ApplicationWindow):
     # ---- reader mode: only the text
 
     def _render(self):
-        text, spans = md.render(self.text(), md.analyze(self.text()))
+        text, spans = md.render(self.text(), self.spans)
         b = self.page
         b.set_text(text)
         self.links, self.tasks, objects = [], [], []
@@ -489,7 +580,8 @@ class Window(Gtk.ApplicationWindow):
                 self.links.append([s.start, s.end, s.data])
             elif s.kind == "task":
                 self.tasks.append((s.start, s.origin))
-        width = COLUMN
+        width, moves = COLUMN, []
+        many = sum(s.kind != "image" for s in objects) > MANY
         # from the end, so that what an object becomes does not move the ones before it
         for s in sorted(objects, key=lambda s: -s.start):
             at = b.get_iter_at_offset(s.start)
@@ -502,21 +594,29 @@ class Window(Gtk.ApplicationWindow):
                 else:
                     words = md.plain(s.replace or "") or s.data
                     b.insert_with_tags_by_name(at, words, "link")
-                    self._shift(s.start, len(words) - 1)
+                    moves.append((s.start, len(words) - 1))
                     self.links.append([s.start, s.start + len(words), s.data])
+                continue
+            if many:
+                words = columns(json.loads(s.data)) if s.kind == "table" else "─" * 40
+                b.insert_with_tags_by_name(at, words, s.kind)
+                moves.append((s.start, len(words) - 1))
                 continue
             anchor = b.create_child_anchor(at)
             widget = self._table(json.loads(s.data)) if s.kind == "table" else self._rule(width)
             self.view.add_child_at_anchor(widget, anchor)
             widget.show_all()
+        self._shift(moves[::-1])
 
-    def _shift(self, after, by):
-        """Links and tasks past an offset move by some characters."""
+    def _shift(self, moves):
+        """Links and tasks move by what was put before them: moves is (offset, by how many characters), in order."""
+        places = [at for at, _by in moves]
+        total = [0] + list(itertools.accumulate(by for _at, by in moves))
         for link in self.links:
-            if link[0] > after:
-                link[0] += by
-                link[1] += by
-        self.tasks = [(o + by if o > after else o, origin) for o, origin in self.tasks]
+            by = total[bisect.bisect_left(places, link[0])]
+            link[0] += by
+            link[1] += by
+        self.tasks = [(at + total[bisect.bisect_left(places, at)], origin) for at, origin in self.tasks]
 
     def _picture(self, url, width):
         u = urlparse(url)
@@ -601,9 +701,7 @@ class Window(Gtk.ApplicationWindow):
         b.delete(i, j)
         b.insert(b.get_iter_at_offset(origin), new)
         b.end_user_action()
-        if self.pending:
-            GLib.source_remove(self.pending)
-        self._restyle()
+        self._now()
         self._render()
         GLib.idle_add(self._scroll_to, where)
 
@@ -642,7 +740,8 @@ class Notes(Gtk.Application):
         Gtk.Application.do_startup(self)
         self.colours = theme()
         css = Gtk.CssProvider()
-        css.load_from_data((CSS % self.colours).encode())
+        # each with its place, or the rules above for that place would win
+        css.load_from_data((CSS % self.colours + pressed(".notes headerbar") + pressed(".notes .toolbar")).encode())
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         for name, callback in (("new", lambda *_a: self.window()), ("quit", lambda *_a: self._quit())):
             a = Gio.SimpleAction.new(name, None)
@@ -664,7 +763,7 @@ class Notes(Gtk.Application):
         """The window that has the file, or a new one."""
         path = os.path.abspath(path)
         for w in self.get_windows():
-            if isinstance(w, Window) and w.path == path:
+            if isinstance(w, Window) and path in (w.path, w.loading):
                 w.present()
                 return w
         return self.window(path)
