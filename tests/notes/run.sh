@@ -88,6 +88,9 @@ xdotool key ctrl+s; until_ eval '[ "$(wins)" = $((N + 2)) ]'; xdotool key alt+o
 until_ grep -q '^x$' "$WORK/ext.md"; ok $? "choosing to overwrite saves what is in the window"
 sleep 0.5; xdotool type --delay 30 'y'; xdotool key ctrl+s
 until_ grep -q '^xy$' "$WORK/ext.md"; ok $? "and the next save does not ask"
+# on a bus of its own, as the program is still open on this one
+dbus-run-session -- python3 -B -W ignore "$HERE/window_test.py" "$PREFIX/bin/lumen-notes" >"$WORK/window" 2>&1; ok $? "it tells of a big file, shows many tables, and its buttons look pressed"
+grep -q '^OK' "$WORK/window" || cat "$WORK/window"
 ! grep -E 'Traceback|Error|CRITICAL' "$WORK/err"; ok $? "with nothing to complain about"
 echo "1..$n"
 [ "$fails" = 0 ]
